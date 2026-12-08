@@ -1886,6 +1886,9 @@
       },
 
       openOwnerLoginModal() {
+        if (!IS_PREVIEW) {
+          this.syncTenantsFromCentralDB(false);
+        }
         const body = `
           <form id="owner-login-form" onsubmit="App.handleOwnerLogin(event)" class="space-y-4">
             <div class="p-3.5 rounded-2xl bg-slate-900 text-white flex items-center gap-3">
@@ -1926,6 +1929,24 @@
         const password = document.getElementById('owner-password').value;
         const cfg = MockStore.centralDB.ownerConfig;
 
+        if (!IS_PREVIEW) {
+          try {
+            const res = await this.apiCall('authenticateUser', 'auth', { username, password });
+            if (res && res.data && res.data.role === 'SaaS Super Admin' && res.data.sessionToken) {
+              this.state.session = res.data;
+              sessionStorage.setItem('BID_SD_SESSION', JSON.stringify(this.state.session));
+              this.closeModal();
+              this.toast('Otentikasi HMAC Owner berhasil! Memuat Central DB...', 'success');
+              this.enterApp();
+              this.syncTenantsFromCentralDB(false);
+              return;
+            }
+          } catch (err) {
+            this.toast(err.message || 'Otentikasi Owner pada server gagal.', 'error');
+            return;
+          }
+        }
+
         if (username === (cfg.ownerUsername || 'superadmin') && password === (cfg.ownerPassword || 'edudigital')) {
           this.state.session = {
             sessionToken: 'OWNER_HMAC_' + Date.now(),
@@ -1941,34 +1962,7 @@
           this.closeModal();
           this.toast('Selamat datang di Portal Owner SaaS!', 'success');
           this.enterApp();
-
-          if (!IS_PREVIEW) {
-            this.apiCall('authenticateUser', 'auth', { username, password })
-              .then(res => {
-                if (res && res.data && res.data.sessionToken) {
-                  this.state.session.sessionToken = res.data.sessionToken;
-                  sessionStorage.setItem('BID_SD_SESSION', JSON.stringify(this.state.session));
-                }
-                this.syncTenantsFromCentralDB(false);
-              })
-              .catch(() => {});
-          }
           return;
-        }
-
-        if (!IS_PREVIEW) {
-          try {
-            const res = await this.apiCall('authenticateUser', 'auth', { username, password });
-            if (res && res.data && res.data.role === 'SaaS Super Admin') {
-              this.state.session = res.data;
-              sessionStorage.setItem('BID_SD_SESSION', JSON.stringify(this.state.session));
-              this.closeModal();
-              this.toast('Selamat datang di Portal Owner SaaS!', 'success');
-              this.enterApp();
-              this.syncTenantsFromCentralDB(false);
-              return;
-            }
-          } catch (err) {}
         }
 
         this.toast('Username atau Kata Sandi Owner salah.', 'error');
@@ -1983,15 +1977,27 @@
             prevStatusMap[t.tenantId] = t.tenantStatus;
           });
 
-          const res = await this.apiCall('listPublicTenants', 'central', {});
+          const isOwnerSession = this.state.session && this.state.session.role === 'SaaS Super Admin';
+          const res = isOwnerSession
+            ? await this.apiCall('listAllTenantsForOwner', 'central', {})
+            : await this.apiCall('listPublicTenants', 'central', {});
+
           if (res && res.data) {
             const list = Array.isArray(res.data) ? res.data : (res.data.tenants || []);
-            if (res.data.ownerConfig && res.data.ownerConfig.ownerWhatsapp) {
-              MockStore.centralDB.ownerConfig.ownerWhatsapp = res.data.ownerConfig.ownerWhatsapp;
+            if (res.data.ownerConfig) {
+              if (res.data.ownerConfig.ownerWhatsapp) {
+                MockStore.centralDB.ownerConfig.ownerWhatsapp = res.data.ownerConfig.ownerWhatsapp;
+              }
               if (res.data.ownerConfig.platformName) {
                 MockStore.centralDB.ownerConfig.platformName = res.data.ownerConfig.platformName;
               }
+              if (typeof res.data.ownerConfig.platformLogoDataUrl === 'string') {
+                MockStore.centralDB.ownerConfig.platformLogoDataUrl = res.data.ownerConfig.platformLogoDataUrl;
+              }
               this.applyPlatformBranding();
+              if (isOwnerSession) {
+                this.updateShellBranding();
+              }
             }
 
             // Sinkronisasi lintas perangkat: hapus cache lokal klien jika telah dihapus Owner di perangkat lain
@@ -2022,7 +2028,7 @@
             }
 
             // Jika klien sedang login dan akunnya dihapus atau di-suspend Owner dari perangkat lain, keluarkan sesi otomatis
-            if (this.state.session && this.state.session.role !== 'SaaS Super Admin') {
+            if (this.state.session && !isOwnerSession) {
               const activeMeta = MockStore.centralDB.tenants[this.state.session.tenantId];
               if (!activeMeta) {
                 this.toast('Akun sekolah Anda telah dihapus oleh Owner SaaS. Sesi diakhiri.', 'error');
@@ -2036,7 +2042,7 @@
               }
             }
 
-            if (this.state.session && this.state.session.role === 'SaaS Super Admin') {
+            if (isOwnerSession) {
               const nowNewCount = Object.values(MockStore.centralDB.tenants).filter(t => t.isNewRegistration).length;
               this.renderSidebar();
               if (isRealtimePoll && nowNewCount > prevNewCount) {
@@ -5333,12 +5339,41 @@
         if (!file) return;
         const reader = new FileReader();
         reader.onload = (ev) => {
-          MockStore.centralDB.ownerConfig.platformLogoDataUrl = ev.target.result;
-          this.persistSaaSState();
-          this.applyPlatformBranding();
-          this.updateShellBranding();
-          this.toast('Logo platform Owner berhasil diperbarui.', 'success');
-          this.navigate('settings');
+          const img = new Image();
+          img.onload = () => {
+            const canvas = document.createElement('canvas');
+            const maxDim = 220;
+            let w = img.width;
+            let h = img.height;
+            if (w > maxDim || h > maxDim) {
+              if (w > h) { h = Math.round((h * maxDim) / w); w = maxDim; }
+              else { w = Math.round((w * maxDim) / h); h = maxDim; }
+            }
+            canvas.width = w;
+            canvas.height = h;
+            const ctx = canvas.getContext('2d');
+            ctx.drawImage(img, 0, 0, w, h);
+            const compressedLogo = canvas.toDataURL('image/png');
+
+            MockStore.centralDB.ownerConfig.platformLogoDataUrl = compressedLogo;
+            this.persistSaaSState();
+            this.applyPlatformBranding();
+            this.updateShellBranding();
+
+            if (!IS_PREVIEW) {
+              const cfg = MockStore.centralDB.ownerConfig;
+              this.apiCall('saveOwnerConfig', 'central', {
+                platformName: cfg.platformName,
+                ownerWhatsapp: cfg.ownerWhatsapp,
+                ownerName: cfg.ownerName,
+                platformLogoDataUrl: compressedLogo
+              }).catch(() => {});
+            }
+
+            this.toast('Logo platform Owner berhasil diperbarui & disinkronkan ke semua perangkat.', 'success');
+            this.navigate('settings');
+          };
+          img.src = ev.target.result;
         };
         reader.readAsDataURL(file);
       },
@@ -5358,9 +5393,14 @@
         this.updateShellBranding();
 
         if (!IS_PREVIEW) {
-          this.apiCall('saveOwnerConfig', 'central', { platformName, ownerWhatsapp }).catch(() => {});
+          this.apiCall('saveOwnerConfig', 'central', {
+            platformName,
+            ownerWhatsapp,
+            ownerName,
+            platformLogoDataUrl: MockStore.centralDB.ownerConfig.platformLogoDataUrl || ''
+          }).catch(() => {});
         }
-        this.toast(`Nomor WA Owner (${ownerWhatsapp}) & pengaturan berhasil disimpan permanen!`, 'success');
+        this.toast(`Nomor WA Owner (${ownerWhatsapp}), logo & pengaturan berhasil disimpan permanen!`, 'success');
       },
 
       saveClientBasicSettings(e) {
