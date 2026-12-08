@@ -1783,7 +1783,7 @@
 
         // Polling Lintas Perangkat (Laptop / Tablet / HP / Browser Berbeda) setiap 5 detik
         setInterval(() => {
-          if (!IS_PREVIEW) {
+          if (!IS_PREVIEW && (!this.state.session || this.state.session.role !== 'SaaS Super Admin')) {
             this.syncTenantsFromCentralDB(false);
           }
         }, 5000);
@@ -1984,6 +1984,7 @@
 
           if (res && res.data) {
             const list = Array.isArray(res.data) ? res.data : (res.data.tenants || []);
+            const lockLogoOverwrite = this.state.ownerLogoLockUntil && Date.now() < this.state.ownerLogoLockUntil;
             if (res.data.ownerConfig) {
               if (res.data.ownerConfig.ownerWhatsapp) {
                 MockStore.centralDB.ownerConfig.ownerWhatsapp = res.data.ownerConfig.ownerWhatsapp;
@@ -1991,7 +1992,7 @@
               if (res.data.ownerConfig.platformName) {
                 MockStore.centralDB.ownerConfig.platformName = res.data.ownerConfig.platformName;
               }
-              if (typeof res.data.ownerConfig.platformLogoDataUrl === 'string') {
+              if (!lockLogoOverwrite && typeof res.data.ownerConfig.platformLogoDataUrl === 'string' && res.data.ownerConfig.platformLogoDataUrl.length > 0) {
                 MockStore.centralDB.ownerConfig.platformLogoDataUrl = res.data.ownerConfig.platformLogoDataUrl;
               }
               this.applyPlatformBranding();
@@ -2000,24 +2001,26 @@
               }
             }
 
-            // Sinkronisasi lintas perangkat: hapus cache lokal klien jika telah dihapus Owner di perangkat lain
-            const remoteIds = new Set(list.map(t => String(t.tenantId)));
-            Object.keys(MockStore.centralDB.tenants).forEach(existingId => {
-              if (!remoteIds.has(String(existingId))) {
-                delete MockStore.centralDB.tenants[existingId];
-                delete MockStore.tenantDatabases[existingId];
-              }
-            });
-
-            list.forEach(t => {
-              const prev = MockStore.centralDB.tenants[t.tenantId] || {};
-              const wasPending = prevStatusMap[t.tenantId] && prevStatusMap[t.tenantId] !== 'ACTIVE';
-              const justActivated = (wasPending && t.tenantStatus === 'ACTIVE') || prev.justActivatedByOwner;
-
-              MockStore.centralDB.tenants[t.tenantId] = Object.assign({}, prev, t, {
-                justActivatedByOwner: justActivated
+            // Sinkronisasi lintas perangkat: perbarui daftar tenant dari Central DB
+            if (list.length > 0 || isOwnerSession) {
+              const remoteIds = new Set(list.map(t => String(t.tenantId)));
+              Object.keys(MockStore.centralDB.tenants).forEach(existingId => {
+                if (!remoteIds.has(String(existingId))) {
+                  delete MockStore.centralDB.tenants[existingId];
+                  delete MockStore.tenantDatabases[existingId];
+                }
               });
-            });
+
+              list.forEach(t => {
+                const prev = MockStore.centralDB.tenants[t.tenantId] || {};
+                const wasPending = prevStatusMap[t.tenantId] && prevStatusMap[t.tenantId] !== 'ACTIVE';
+                const justActivated = (wasPending && t.tenantStatus === 'ACTIVE') || prev.justActivatedByOwner;
+
+                MockStore.centralDB.tenants[t.tenantId] = Object.assign({}, prev, t, {
+                  justActivatedByOwner: justActivated
+                });
+              });
+            }
 
             this.persistSaaSState();
             this.populateTenantDropdown();
@@ -2027,15 +2030,10 @@
               this.handleLoginUsernameInput(loginUserEl.value);
             }
 
-            // Jika klien sedang login dan akunnya dihapus atau di-suspend Owner dari perangkat lain, keluarkan sesi otomatis
-            if (this.state.session && !isOwnerSession) {
-              const activeMeta = MockStore.centralDB.tenants[this.state.session.tenantId];
-              if (!activeMeta) {
-                this.toast('Akun sekolah Anda telah dihapus oleh Owner SaaS. Sesi diakhiri.', 'error');
-                this.logout();
-                return;
-              }
-              if (activeMeta.tenantStatus === 'SUSPENDED') {
+            // Hanya keluarkan sesi klien jika server secara eksplisit menyatakan SUSPENDED
+            if (this.state.session && !isOwnerSession && list.length > 0) {
+              const activeMeta = list.find(t => String(t.tenantId) === String(this.state.session.tenantId));
+              if (activeMeta && activeMeta.tenantStatus === 'SUSPENDED') {
                 this.toast('Lisensi sekolah Anda ditangguhkan (SUSPENDED) oleh Owner SaaS.', 'error');
                 this.logout();
                 return;
@@ -5338,11 +5336,11 @@
         const file = e.target.files[0];
         if (!file) return;
         const reader = new FileReader();
-        reader.onload = (ev) => {
+        reader.onload = async (ev) => {
           const img = new Image();
-          img.onload = () => {
+          img.onload = async () => {
             const canvas = document.createElement('canvas');
-            const maxDim = 220;
+            const maxDim = 160;
             let w = img.width;
             let h = img.height;
             if (w > maxDim || h > maxDim) {
@@ -5353,38 +5351,48 @@
             canvas.height = h;
             const ctx = canvas.getContext('2d');
             ctx.drawImage(img, 0, 0, w, h);
-            const compressedLogo = canvas.toDataURL('image/png');
+            let compressedLogo = canvas.toDataURL('image/png');
+            if (compressedLogo.length > 42000) {
+              compressedLogo = canvas.toDataURL('image/webp', 0.85);
+            }
 
+            this.state.ownerLogoLockUntil = Date.now() + 20000;
             MockStore.centralDB.ownerConfig.platformLogoDataUrl = compressedLogo;
             this.persistSaaSState();
             this.applyPlatformBranding();
             this.updateShellBranding();
+            this.navigate('settings');
 
             if (!IS_PREVIEW) {
               const cfg = MockStore.centralDB.ownerConfig;
-              this.apiCall('saveOwnerConfig', 'central', {
-                platformName: cfg.platformName,
-                ownerWhatsapp: cfg.ownerWhatsapp,
-                ownerName: cfg.ownerName,
-                platformLogoDataUrl: compressedLogo
-              }).catch(() => {});
+              try {
+                await this.apiCall('saveOwnerConfig', 'central', {
+                  platformName: cfg.platformName,
+                  ownerWhatsapp: cfg.ownerWhatsapp,
+                  ownerName: cfg.ownerName,
+                  platformLogoDataUrl: compressedLogo
+                });
+                this.toast('Logo platform Owner tersimpan permanen di Central DB!', 'success');
+              } catch (err) {
+                this.toast('Gagal menyimpan logo ke Google Sheets: ' + err.message, 'error');
+              }
+            } else {
+              this.toast('Logo platform Owner berhasil diperbarui.', 'success');
             }
-
-            this.toast('Logo platform Owner berhasil diperbarui & disinkronkan ke semua perangkat.', 'success');
-            this.navigate('settings');
           };
           img.src = ev.target.result;
         };
         reader.readAsDataURL(file);
       },
 
-      saveOwnerSettings(e) {
+      async saveOwnerSettings(e) {
         e.preventDefault();
         const fd = new FormData(e.target);
         const platformName = Security.sanitizeInput(fd.get('platformName'));
         const ownerWhatsapp = Security.normalizeWhatsappNumber(fd.get('ownerWhatsapp'));
         const ownerName = Security.sanitizeInput(fd.get('ownerName'));
 
+        this.state.ownerLogoLockUntil = Date.now() + 20000;
         MockStore.centralDB.ownerConfig.platformName = platformName;
         MockStore.centralDB.ownerConfig.ownerWhatsapp = ownerWhatsapp;
         MockStore.centralDB.ownerConfig.ownerName = ownerName;
@@ -5393,12 +5401,18 @@
         this.updateShellBranding();
 
         if (!IS_PREVIEW) {
-          this.apiCall('saveOwnerConfig', 'central', {
-            platformName,
-            ownerWhatsapp,
-            ownerName,
-            platformLogoDataUrl: MockStore.centralDB.ownerConfig.platformLogoDataUrl || ''
-          }).catch(() => {});
+          try {
+            await this.apiCall('saveOwnerConfig', 'central', {
+              platformName,
+              ownerWhatsapp,
+              ownerName,
+              platformLogoDataUrl: MockStore.centralDB.ownerConfig.platformLogoDataUrl || ''
+            });
+            this.toast(`Nomor WA Owner (${ownerWhatsapp}), logo & pengaturan berhasil disimpan permanen!`, 'success');
+          } catch (err) {
+            this.toast('Gagal menyimpan ke Central DB: ' + err.message, 'error');
+          }
+          return;
         }
         this.toast(`Nomor WA Owner (${ownerWhatsapp}), logo & pengaturan berhasil disimpan permanen!`, 'success');
       },
