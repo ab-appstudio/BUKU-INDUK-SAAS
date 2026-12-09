@@ -4818,14 +4818,14 @@
               <div class="p-3.5 rounded-2xl bg-sky-50 border border-blue-200">
                 <label class="block font-bold text-blue-900 mb-1">Upload Logo Kiri Kop (Pemda/Yayasan)</label>
                 <input type="file" accept="image/*" onchange="App.handleKopLogoUpload(event, 'left')" class="text-xs" />
-              </div>
-              <div class="p-3.5 rounded-2xl bg-sky-50 border border-blue-200">
-                <label class="block font-bold text-blue-900 mb-1">Upload Logo Kanan Kop (Tut Wuri / Sekolah)</label>
-                <input type="file" accept="image/*" onchange="App.handleKopLogoUpload(event, 'right')" class="text-xs" />
-              </div>
-
-              <div class="sm:col-span-2 flex justify-end">
-                <button type="submit" class="px-6 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold shadow-md">Simpan Kop Surat &amp; Profil Sekolah</button>
+              <div class="md:col-span-2 flex flex-col gap-2">
+                <div id="claim-storage-feedback-box" class="hidden p-3.5 rounded-2xl text-xs font-bold border"></div>
+                <div class="flex justify-end">
+                  <button type="submit" id="btn-claim-client-storage" class="px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-extrabold shadow-md flex items-center gap-2">
+                    <i data-lucide="shield-check" class="w-4 h-4"></i>
+                    <span>Tautkan &amp; Pindahkan 100% ke Akun Sekolah</span>
+                  </button>
+                </div>
               </div>
             </form>
           </div>
@@ -5074,6 +5074,7 @@
         const meta = this.getActiveTenantMeta();
         if (!meta) return;
         const fd = new FormData(e.target);
+        const feedbackBox = document.getElementById('claim-storage-feedback-box');
         const extractId = (raw) => {
           const s = String(raw || '').trim();
           const m = s.match(/[-\w]{25,}/);
@@ -5082,8 +5083,20 @@
         const spreadsheetId = extractId(fd.get('spreadsheetId'));
         const driveFolderId = extractId(fd.get('driveFolderId'));
 
+        const showClaimBanner = (isSuccess, titleText, detailText) => {
+          if (!feedbackBox) return;
+          feedbackBox.className = isSuccess
+            ? 'p-3.5 rounded-2xl text-xs border bg-emerald-50 border-emerald-400 text-emerald-950 notif-soft-in'
+            : 'p-3.5 rounded-2xl text-xs border bg-rose-50 border-rose-400 text-rose-950 notif-soft-in';
+          feedbackBox.innerHTML = `
+            <div class="font-extrabold text-sm ${isSuccess ? 'text-emerald-900' : 'text-rose-900'}">${Security.escapeHtml(titleText)}</div>
+            <div class="mt-0.5 font-medium ${isSuccess ? 'text-emerald-800' : 'text-rose-800'}">${Security.escapeHtml(detailText)}</div>
+          `;
+        };
+
         if (!spreadsheetId || !driveFolderId) {
-          this.toast('ID/URL Spreadsheet dan Folder Drive wajib diisi.', 'error');
+          showClaimBanner(false, 'Proses Tautan Gagal!', 'URL atau ID Google Spreadsheet dan Folder Google Drive wajib diisi dengan benar.');
+          this.toast('Proses tautan gagal: ID/URL Spreadsheet dan Folder Drive wajib diisi.', 'error');
           return;
         }
 
@@ -5108,52 +5121,295 @@
 
           meta.ownershipMode = 'CLIENT_OWNED_VERIFIED';
           this.persistSaaSState();
-          await this.pushActiveTenantToGAS();
-          this.toast('Berhasil! Database & Folder Arsip kini 100% tertaut ke akun Google Drive sekolah Anda.', 'success');
+          this.pushActiveTenantToGAS();
+          this.toast('Proses Tautan Berhasil! Database & Folder Arsip kini 100% tertaut ke akun sekolah Anda.', 'success');
           this.navigate('settings');
+          setTimeout(() => {
+            const newFeedbackBox = document.getElementById('claim-storage-feedback-box');
+            if (newFeedbackBox) {
+              newFeedbackBox.className = 'p-3.5 rounded-2xl text-xs border bg-emerald-50 border-emerald-400 text-emerald-950 notif-soft-in';
+              newFeedbackBox.innerHTML = `
+                <div class="font-extrabold text-sm text-emerald-900">Proses Tautan Berhasil (100% Milik Sekolah)</div>
+                <div class="mt-0.5 font-medium text-emerald-800">Google Spreadsheet (ID: ${Security.escapeHtml(spreadsheetId)}) dan Folder Drive Arsip (ID: ${Security.escapeHtml(driveFolderId)}) telah terverifikasi dan aktif digunakan.</div>
+              `;
+            }
+          }, 20);
         } catch (err) {
-          this.toast(err.message, 'error');
+          const errMsg = err && err.message ? err.message : 'Gagal mengakses Spreadsheet/Folder Google Drive sekolah.';
+          showClaimBanner(false, 'Proses Tautan Gagal!', errMsg);
+          this.toast('Proses tautan gagal: ' + errMsg, 'error');
         }
       },
+      openNewTransferModal(type = 'MUTASI_MASUK') {
+        const db = this.getActiveTenantDB();
+        if (!db) return;
+        const classes = this.syncClassroomsFromStudents(db);
+        const activeStudents = db.students.filter(s => s.status !== 'MUTASI KELUAR' && s.status !== 'LULUS');
 
-      handleOwnerPlatformLogoUpload(e) {
-        const file = e.target.files[0];
-        if (!file) return;
-        const reader = new FileReader();
-        reader.onload = (ev) => {
-          const img = new Image();
-          img.onload = async () => {
-            const canvas = document.createElement('canvas');
-            const maxDim = 160;
-            const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
-            canvas.width = Math.round(img.width * scale);
-            canvas.height = Math.round(img.height * scale);
-            const ctx = canvas.getContext('2d');
-            ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-            const compressed = canvas.toDataURL('image/png');
+        const body = `
+          <form id="transfer-new-form" onsubmit="App.submitTransfer(event)" class="space-y-3 text-xs">
+            <input type="hidden" name="type" value="${Security.escapeHtml(type)}" />
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label class="block font-bold mb-1">Tanggal Mutasi *</label>
+                <input type="date" name="date" required value="${new Date().toISOString().slice(0, 10)}" class="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl" />
+              </div>
+              <div>
+                <label class="block font-bold mb-1">Nomor Surat Mutasi *</label>
+                <input type="text" name="letterNumber" required placeholder="421.2/102/MUT/2026" class="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl" />
+              </div>
+            </div>
 
-            this.state.ownerLogoLockUntil = Date.now() + 20000;
-            MockStore.centralDB.ownerConfig.platformLogoDataUrl = compressed;
-            this.persistSaaSState();
-            this.applyPlatformBranding();
-            this.updateShellBranding();
+            ${type === 'MUTASI_KELUAR' ? `
+              <div>
+                <label class="block font-bold mb-1">Pilih Siswa Aktif yang Mutasi Keluar *</label>
+                <select name="existingStudentId" onchange="App.prefillOutgoingTransferStudent(this.value)" class="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl font-bold">
+                  <option value="">-- Pilih Peserta Didik --</option>
+                  ${activeStudents.map(s => `<option value="${Security.escapeHtml(s.studentId)}">${Security.escapeHtml(s.nis)} — ${Security.escapeHtml(s.fullName)} (Kelas ${Security.escapeHtml(s.classroom)})</option>`).join('')}
+                </select>
+              </div>
+            ` : ''}
 
-            const previewBox = document.getElementById('owner-logo-preview-box');
-            if (previewBox) previewBox.innerHTML = `<img src="${compressed}" class="w-full h-full object-contain" />`;
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label class="block font-bold mb-1">NISN Siswa *</label>
+                <input type="text" id="trf-nisn" name="nisn" required placeholder="015xxxxxxx" class="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl" />
+              </div>
+              <div>
+                <label class="block font-bold mb-1">Nama Lengkap Siswa *</label>
+                <input type="text" id="trf-student-name" name="studentName" required class="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl" />
+              </div>
+              <div>
+                <label class="block font-bold mb-1">Jenis Kelamin *</label>
+                <select id="trf-gender" name="gender" class="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl">
+                  <option value="L">Laki-laki (L)</option>
+                  <option value="P">Perempuan (P)</option>
+                </select>
+              </div>
+              <div>
+                <label class="block font-bold mb-1">Kelas Tujuan / Saat Ini *</label>
+                <select id="trf-target-class" name="targetClass" class="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl font-bold">
+                  ${classes.map(c => `<option value="${Security.escapeHtml(c.name)}">Kelas ${Security.escapeHtml(c.name)}</option>`).join('')}
+                </select>
+              </div>
+              ${type === 'MUTASI_MASUK' ? `
+                <div>
+                  <label class="block font-bold mb-1">Tempat Lahir *</label>
+                  <input type="text" name="birthPlace" required value="${Security.escapeHtml(db.profile.district || 'Tangerang')}" class="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl" />
+                </div>
+                <div>
+                  <label class="block font-bold mb-1">Tanggal Lahir *</label>
+                  <input type="date" name="birthDate" required value="2017-05-10" class="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl" />
+                </div>
+                <div>
+                  <label class="block font-bold mb-1">Nama Ayah Kandung</label>
+                  <input type="text" name="fatherName" placeholder="Nama Ayah" class="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl" />
+                </div>
+              ` : ''}
+              <div>
+                <label class="block font-bold mb-1">Nama Ibu Kandung *</label>
+                <input type="text" id="trf-mother-name" name="motherName" required class="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl" />
+              </div>
+              ${type === 'MUTASI_MASUK' ? `
+                <div class="sm:col-span-2">
+                  <label class="block font-bold mb-1">Alamat Tempat Tinggal</label>
+                  <input type="text" name="address" placeholder="Alamat lengkap siswa mutasi masuk" class="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl" />
+                </div>
+              ` : ''}
+            </div>
 
-            if (!IS_PREVIEW) {
-              this.apiCall('saveOwnerConfig', 'central', {
-                platformName: MockStore.centralDB.ownerConfig.platformName,
-                ownerWhatsapp: MockStore.centralDB.ownerConfig.ownerWhatsapp,
-                ownerName: MockStore.centralDB.ownerConfig.ownerName,
-                platformLogoDataUrl: compressed
-              }).catch(() => {});
-            }
-            this.toast('Logo aplikasi platform berhasil diperbarui.', 'success');
-          };
-          img.src = ev.target.result;
+            <div>
+              <label class="block font-bold mb-1">${type === 'MUTASI_MASUK' ? 'Nama Sekolah Asal *' : 'Nama Sekolah Tujuan Pindah *'}</label>
+              <input type="text" name="schoolPartner" required placeholder="${type === 'MUTASI_MASUK' ? 'Contoh: SDN 05 Cengkareng' : 'Contoh: SDN 02 Serpong'}" class="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl" />
+            </div>
+
+            <div>
+              <label class="block font-bold mb-1">Alasan Mutasi *</label>
+              <input type="text" name="reason" required placeholder="Contoh: Mengikuti kepindahan tugas orang tua" class="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl" />
+            </div>
+
+            <label class="flex items-center gap-2 pt-1 font-bold text-blue-700 cursor-pointer">
+              <input type="checkbox" name="autoApprove" checked class="rounded" />
+              <span>Langsung Setujui &amp; Sinkronkan ke Daftar Peserta Didik dan Buku Induk</span>
+            </label>
+          </form>
+        `;
+        const footer = `
+          <button type="button" onclick="App.closeModal()" class="px-4 py-2 rounded-xl border border-slate-200 text-xs font-semibold">Batal</button>
+          <button type="submit" form="transfer-new-form" class="px-5 py-2.5 rounded-xl bg-blue-600 text-white text-xs font-bold">Simpan Data Mutasi</button>
+        `;
+        this.openModal(type === 'MUTASI_MASUK' ? 'Pengajuan Mutasi Masuk Baru' : 'Pengajuan Mutasi Keluar Baru', body, footer, 'max-w-xl');
+      },
+
+      prefillOutgoingTransferStudent(studentId) {
+        const db = this.getActiveTenantDB();
+        if (!db || !studentId) return;
+        const st = db.students.find(s => s.studentId === studentId);
+        if (!st) return;
+        const nisnEl = document.getElementById('trf-nisn');
+        const nameEl = document.getElementById('trf-student-name');
+        const genderEl = document.getElementById('trf-gender');
+        const motherEl = document.getElementById('trf-mother-name');
+        const clsEl = document.getElementById('trf-target-class');
+        if (nisnEl) nisnEl.value = st.nisn || '';
+        if (nameEl) nameEl.value = st.fullName || '';
+        if (genderEl) genderEl.value = st.gender || 'L';
+        if (motherEl) motherEl.value = st.family?.motherName || '';
+        if (clsEl) clsEl.value = st.classroom || '1A';
+      },
+
+      submitTransfer(e) {
+        e.preventDefault();
+        const db = this.getActiveTenantDB();
+        if (!db) return;
+        const fd = new FormData(e.target);
+        const type = Security.sanitizeInput(fd.get('type'));
+        const partner = Security.sanitizeInput(fd.get('schoolPartner'));
+        const autoApprove = fd.get('autoApprove') === 'on';
+
+        const tr = {
+          transferId: 'TRF-' + Date.now(),
+          type: type,
+          existingStudentId: Security.sanitizeInput(fd.get('existingStudentId') || ''),
+          date: Security.sanitizeInput(fd.get('date')),
+          letterNumber: Security.sanitizeInput(fd.get('letterNumber')),
+          nisn: Security.sanitizeInput(fd.get('nisn')),
+          studentName: Security.sanitizeInput(fd.get('studentName')),
+          gender: Security.sanitizeInput(fd.get('gender') || 'L'),
+          birthPlace: Security.sanitizeInput(fd.get('birthPlace') || db.profile.district || 'Tangerang'),
+          birthDate: Security.sanitizeInput(fd.get('birthDate') || '2017-01-01'),
+          fatherName: Security.sanitizeInput(fd.get('fatherName') || '-'),
+          motherName: Security.sanitizeInput(fd.get('motherName')),
+          address: Security.sanitizeInput(fd.get('address') || '-'),
+          targetClass: Security.sanitizeInput(fd.get('targetClass')).toUpperCase(),
+          originSchool: type === 'MUTASI_MASUK' ? partner : db.profile.schoolName,
+          destSchool: type === 'MUTASI_KELUAR' ? partner : db.profile.schoolName,
+          reason: Security.sanitizeInput(fd.get('reason')),
+          status: autoApprove ? 'APPROVED' : 'PENDING_APPROVAL'
         };
-        reader.readAsDataURL(file);
+
+        db.transfers.unshift(tr);
+        if (autoApprove) {
+          this.syncTransferToStudentAndBukuInduk(tr);
+        }
+        this.persistSaaSState();
+        this.pushActiveTenantToGAS();
+        this.renderSidebar();
+        this.closeModal();
+
+        if (autoApprove && type === 'MUTASI_MASUK') {
+          this.toast(`Mutasi Masuk ${tr.studentName} disetujui & langsung ditambahkan ke Daftar Peserta Didik!`, 'success');
+        } else if (autoApprove && type === 'MUTASI_KELUAR') {
+          this.toast(`Mutasi Keluar ${tr.studentName} disetujui & dihapus dari Daftar Peserta Didik aktif (ditandai MUTASI KELUAR).`, 'success');
+        } else {
+          this.toast('Data mutasi siswa berhasil disimpan (menunggu persetujuan).', 'info');
+        }
+        this.navigate('transfers');
+      },
+
+      approveTransfer(transferId) {
+        const db = this.getActiveTenantDB();
+        if (!db) return;
+        const tr = db.transfers.find(t => t.transferId === transferId);
+        if (!tr) return;
+        tr.status = 'APPROVED';
+        this.syncTransferToStudentAndBukuInduk(tr);
+        this.persistSaaSState();
+        this.pushActiveTenantToGAS();
+        this.renderSidebar();
+        this.toast(
+          tr.type === 'MUTASI_MASUK'
+            ? `Mutasi Masuk ${tr.studentName} disetujui & langsung masuk ke Daftar Peserta Didik!`
+            : `Mutasi Keluar ${tr.studentName} disetujui & dihapus dari Daftar Peserta Didik aktif.`,
+          'success'
+        );
+        this.navigate('transfers');
+      },
+
+      syncTransferToStudentAndBukuInduk(tr) {
+        const db = this.getActiveTenantDB();
+        if (!db || !tr) return;
+        const level = parseInt(String(tr.targetClass || '1A').charAt(0), 10) || 1;
+        db.transferredOutArchive = db.transferredOutArchive || [];
+
+        if (tr.type === 'MUTASI_MASUK') {
+          const exists = db.students.some(s =>
+            (tr.nisn && tr.nisn !== '-' && String(s.nisn) === String(tr.nisn)) ||
+            String(s.fullName).trim().toLowerCase() === String(tr.studentName).trim().toLowerCase()
+          );
+          if (!exists) {
+            const newStudent = {
+              studentId: 'STD-' + Date.now(),
+              nis: String(Date.now()).slice(-9),
+              nisn: tr.nisn || '-',
+              nik: '-',
+              noKK: '-',
+              aktaRegNo: '-',
+              fullName: tr.studentName,
+              nickName: tr.studentName.split(' ')[0],
+              gender: tr.gender || 'L',
+              birthPlace: tr.birthPlace || db.profile.district || 'Tangerang',
+              birthDate: tr.birthDate || '2017-01-01',
+              religion: 'Islam',
+              citizenship: 'WNI',
+              specialNeeds: 'Tidak Ada',
+              childOrder: 1,
+              siblingsCount: 1,
+              address: tr.address || '-',
+              photoDataUrl: '',
+              currentLevel: level,
+              classroom: tr.targetClass || '1A',
+              entryDate: tr.date || new Date().toISOString().slice(0, 10),
+              entryType: `Mutasi Masuk / Pindahan dari ${tr.originSchool}`,
+              previousSchool: tr.originSchool,
+              sttbNumber: tr.letterNumber,
+              status: 'AKTIF',
+              academicYear: this.state.academicYear,
+              family: {
+                fatherName: tr.fatherName || '-',
+                motherName: tr.motherName || '-'
+              },
+              classHistory: [{
+                level,
+                classroom: tr.targetClass || '1A',
+                year: this.state.academicYear,
+                homeroom: `Wali Kelas ${tr.targetClass || '1A'}`,
+                result: `Mutasi Masuk dari ${tr.originSchool}`
+              }],
+              grades: [],
+              achievements: []
+            };
+            db.students.unshift(newStudent);
+            this.state.selectedStudentId = newStudent.studentId;
+          }
+        } else if (tr.type === 'MUTASI_KELUAR') {
+          const matchIdx = db.students.findIndex(s =>
+            (tr.existingStudentId && s.studentId === tr.existingStudentId) ||
+            (tr.nisn && tr.nisn !== '-' && String(s.nisn) === String(tr.nisn)) ||
+            String(s.fullName).trim().toLowerCase() === String(tr.studentName).trim().toLowerCase()
+          );
+          if (matchIdx !== -1) {
+            const removedStudent = db.students[matchIdx];
+            removedStudent.status = 'MUTASI KELUAR';
+            removedStudent.classHistory = removedStudent.classHistory || [];
+            removedStudent.classHistory.push({
+              level: removedStudent.currentLevel,
+              classroom: removedStudent.classroom,
+              year: this.state.academicYear,
+              homeroom: '-',
+              result: `Mutasi Keluar / Pindah ke ${tr.destSchool} (${tr.date})`
+            });
+            db.transferredOutArchive.unshift(removedStudent);
+            // Hapus langsung dari Daftar Peserta Didik aktif
+            db.students.splice(matchIdx, 1);
+            if (this.state.selectedStudentId === removedStudent.studentId) {
+              this.state.selectedStudentId = db.students[0]?.studentId || null;
+            }
+          }
+          tr.status = 'APPROVED';
+          tr.markedOut = true;
+        }
+        this.syncClassroomsFromStudents(db);
       },
 
       // =======================================================================
