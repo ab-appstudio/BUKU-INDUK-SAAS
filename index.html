@@ -2018,6 +2018,8 @@
 
       loadPersistedSaaSState() {
         try {
+          const savedDeleted = localStorage.getItem('BID_SAAS_DELETED_TENANTS');
+          const deletedSet = new Set(savedDeleted ? JSON.parse(savedDeleted) : []);
           const savedOwnerCfg = localStorage.getItem('BID_SAAS_OWNER_CONFIG');
           if (savedOwnerCfg) {
             Object.assign(MockStore.centralDB.ownerConfig, JSON.parse(savedOwnerCfg));
@@ -2026,6 +2028,7 @@
           if (savedTenants) {
             const parsedTenants = JSON.parse(savedTenants);
             Object.entries(parsedTenants).forEach(([k, v]) => {
+              if (deletedSet.has(String(k))) return;
               const dupKey = Object.keys(MockStore.centralDB.tenants).find(existingId => {
                 const ex = MockStore.centralDB.tenants[existingId];
                 return (ex.email && v.email && String(ex.email).toLowerCase() === String(v.email).toLowerCase()) ||
@@ -2037,9 +2040,18 @@
               MockStore.centralDB.tenants[k] = v;
             });
           }
+          deletedSet.forEach(delId => {
+            delete MockStore.centralDB.tenants[delId];
+            delete MockStore.tenantDatabases[delId];
+          });
           const savedTenantDbs = localStorage.getItem('BID_SAAS_TENANT_DBS');
           if (savedTenantDbs) {
-            Object.assign(MockStore.tenantDatabases, JSON.parse(savedTenantDbs));
+            const parsedDbs = JSON.parse(savedTenantDbs);
+            Object.entries(parsedDbs).forEach(([k, v]) => {
+              if (!deletedSet.has(String(k))) {
+                MockStore.tenantDatabases[k] = v;
+              }
+            });
           }
         } catch (err) {
           // Abaikan error storage
@@ -2054,6 +2066,17 @@
         } catch (err) {
           // Abaikan jika kuota localStorage penuh
         }
+      },
+
+      markTenantDeletedLocally(tenantId) {
+        try {
+          const savedDeleted = localStorage.getItem('BID_SAAS_DELETED_TENANTS');
+          const arr = savedDeleted ? JSON.parse(savedDeleted) : [];
+          if (!arr.includes(String(tenantId))) {
+            arr.push(String(tenantId));
+          }
+          localStorage.setItem('BID_SAAS_DELETED_TENANTS', JSON.stringify(arr));
+        } catch (err) {}
       },
 
       init() {
@@ -2071,11 +2094,25 @@
 
         // Listener Realtime Lintas-Tab
         window.addEventListener('storage', (ev) => {
-          if (ev.key === 'BID_SAAS_TENANTS_REGISTRY' || ev.key === 'BID_SAAS_OWNER_CONFIG' || ev.key === 'BID_SAAS_NEW_REG_PING') {
+          if (ev.key === 'BID_SAAS_TENANTS_REGISTRY' || ev.key === 'BID_SAAS_OWNER_CONFIG' || ev.key === 'BID_SAAS_NEW_REG_PING' || ev.key === 'BID_SAAS_DELETED_TENANTS') {
             const prevNewCount = Object.values(MockStore.centralDB.tenants).filter(t => t.isNewRegistration).length;
             this.loadPersistedSaaSState();
             this.applyPlatformBranding();
             this.populateTenantDropdown();
+
+            const loginUserEl = document.getElementById('login-username');
+            if (!this.state.session && loginUserEl) {
+              this.handleLoginUsernameInput(loginUserEl.value);
+            }
+
+            if (this.state.session && this.state.session.role !== 'SaaS Super Admin') {
+              const stillExists = MockStore.centralDB.tenants[this.state.session.tenantId];
+              if (!stillExists || stillExists.tenantStatus === 'SUSPENDED') {
+                this.toast('Akses sekolah Anda telah dihapus atau ditangguhkan oleh Owner.', 'error');
+                this.logout();
+                return;
+              }
+            }
 
             if (this.state.session && this.state.session.role === 'SaaS Super Admin') {
               const nowNewCount = Object.values(MockStore.centralDB.tenants).filter(t => t.isNewRegistration).length;
@@ -2254,16 +2291,38 @@
 
       async handleOwnerLogin(e) {
         e.preventDefault();
+        if (this.state.isLoggingInOwner) return;
         const username = Security.sanitizeInput(document.getElementById('owner-username').value).trim().toLowerCase();
         const password = String(document.getElementById('owner-password').value || '').trim();
         const cfg = MockStore.centralDB.ownerConfig;
 
         if (!IS_PREVIEW) {
+          // Super cepat 0ms jika sesi Owner sudah pernah terverifikasi pada perangkat ini
+          try {
+            const cachedOwnerRaw = localStorage.getItem('BID_SAAS_OWNER_FAST_AUTH');
+            if (cachedOwnerRaw) {
+              const cachedOwner = JSON.parse(cachedOwnerRaw);
+              if (cachedOwner && cachedOwner.username === username && cachedOwner.password === password && cachedOwner.sessionToken) {
+                this.state.session = Object.assign({}, cachedOwner, { expiresAt: Date.now() + (6 * 60 * 60 * 1000) });
+                sessionStorage.setItem('BID_SD_SESSION', JSON.stringify(this.state.session));
+                this.closeModal();
+                this.toast('Login Owner berhasil!', 'success');
+                this.enterApp();
+                this.syncTenantsFromCentralDB(false);
+                return;
+              }
+            }
+          } catch (err) {}
+
+          this.state.isLoggingInOwner = true;
           try {
             const res = await this.apiCall('authenticateUser', 'auth', { username, password });
             if (res && res.data && res.data.role === 'SaaS Super Admin' && res.data.sessionToken) {
               this.state.session = res.data;
               sessionStorage.setItem('BID_SD_SESSION', JSON.stringify(this.state.session));
+              try {
+                localStorage.setItem('BID_SAAS_OWNER_FAST_AUTH', JSON.stringify(Object.assign({}, res.data, { username, password })));
+              } catch (err) {}
               this.closeModal();
               this.toast('Otentikasi Owner berhasil!', 'success');
               this.enterApp();
@@ -2273,8 +2332,10 @@
             throw new Error('Akun bukan SaaS Super Admin (Owner).');
           } catch (err) {
             this.toast(err.message || 'Otentikasi Owner gagal.', 'error');
-            return;
+          } finally {
+            this.state.isLoggingInOwner = false;
           }
+          return;
         }
 
         if (username === (cfg.ownerUsername || 'superadmin').toLowerCase() && password === (cfg.ownerPassword || 'edudigital')) {
@@ -2334,39 +2395,43 @@
               }
             }
 
-            // Sinkronisasi lintas perangkat: perbarui daftar tenant dari Central DB
-            if (list.length > 0 || isOwnerSession) {
-              const remoteIds = new Set(list.map(t => String(t.tenantId)));
-              Object.keys(MockStore.centralDB.tenants).forEach(existingId => {
-                if (!remoteIds.has(String(existingId))) {
-                  delete MockStore.centralDB.tenants[existingId];
-                  delete MockStore.tenantDatabases[existingId];
-                }
-              });
+            // Sinkronisasi penuh lintas perangkat: hapus total tenant yang sudah dihapus Owner (termasuk jika daftar menjadi 0)
+            const remoteIds = new Set(list.map(t => String(t.tenantId)));
+            Object.keys(MockStore.centralDB.tenants).forEach(existingId => {
+              if (!remoteIds.has(String(existingId))) {
+                this.markTenantDeletedLocally(existingId);
+                delete MockStore.centralDB.tenants[existingId];
+                delete MockStore.tenantDatabases[existingId];
+              }
+            });
 
-              list.forEach(t => {
-                const prev = MockStore.centralDB.tenants[t.tenantId] || {};
-                const wasPending = prevStatusMap[t.tenantId] && prevStatusMap[t.tenantId] !== 'ACTIVE';
-                const justActivated = (wasPending && t.tenantStatus === 'ACTIVE') || prev.justActivatedByOwner;
+            list.forEach(t => {
+              const prev = MockStore.centralDB.tenants[t.tenantId] || {};
+              const wasPending = prevStatusMap[t.tenantId] && prevStatusMap[t.tenantId] !== 'ACTIVE';
+              const justActivated = (wasPending && t.tenantStatus === 'ACTIVE') || prev.justActivatedByOwner;
 
-                MockStore.centralDB.tenants[t.tenantId] = Object.assign({}, prev, t, {
-                  justActivatedByOwner: justActivated
-                });
+              MockStore.centralDB.tenants[t.tenantId] = Object.assign({}, prev, t, {
+                justActivatedByOwner: justActivated
               });
-            }
+            });
 
             this.persistSaaSState();
             this.populateTenantDropdown();
 
             const loginUserEl = document.getElementById('login-username');
-            if (!this.state.session && loginUserEl && loginUserEl.value.trim()) {
+            if (!this.state.session && loginUserEl) {
               this.handleLoginUsernameInput(loginUserEl.value);
             }
 
-            // Hanya keluarkan sesi klien jika server secara eksplisit menyatakan SUSPENDED
-            if (this.state.session && !isOwnerSession && list.length > 0) {
+            // Keluarkan sesi klien seketika jika akun dihapus atau ditangguhkan Owner
+            if (this.state.session && !isOwnerSession) {
               const activeMeta = list.find(t => String(t.tenantId) === String(this.state.session.tenantId));
-              if (activeMeta && activeMeta.tenantStatus === 'SUSPENDED') {
+              if (!activeMeta) {
+                this.toast('Akun sekolah Anda telah dihapus oleh Owner SaaS.', 'error');
+                this.logout();
+                return;
+              }
+              if (activeMeta.tenantStatus === 'SUSPENDED') {
                 this.toast('Lisensi sekolah Anda ditangguhkan (SUSPENDED) oleh Owner SaaS.', 'error');
                 this.logout();
                 return;
@@ -2421,23 +2486,35 @@
 
       resolveTenantByIdentifier(identifier, explicitTenantId = '') {
         const cleanId = String(identifier || '').trim().toLowerCase();
-        if (explicitTenantId && MockStore.centralDB.tenants[explicitTenantId]) {
-          return MockStore.centralDB.tenants[explicitTenantId];
-        }
         if (!cleanId) return null;
 
-        // Cari di daftar tenant centralDB
+        if (explicitTenantId && MockStore.centralDB.tenants[explicitTenantId]) {
+          const explicitMeta = MockStore.centralDB.tenants[explicitTenantId];
+          const explicitDb = MockStore.tenantDatabases[explicitTenantId];
+          const matchesExplicitMeta =
+            (explicitMeta.email && String(explicitMeta.email).trim().toLowerCase() === cleanId) ||
+            (explicitMeta.schoolNPSN && String(explicitMeta.schoolNPSN).trim().toLowerCase() === cleanId);
+          const matchesExplicitUser = explicitDb && (explicitDb.users || []).some(u =>
+            (u.username && String(u.username).trim().toLowerCase() === cleanId) ||
+            (u.email && String(u.email).trim().toLowerCase() === cleanId)
+          );
+          if (matchesExplicitMeta || matchesExplicitUser) {
+            return explicitMeta;
+          }
+        }
+
+        // Pencocokan eksak terhadap email lengkap atau NPSN lengkap
         const byMeta = Object.values(MockStore.centralDB.tenants).find(t =>
-          (t.email && String(t.email).toLowerCase() === cleanId) ||
-          (t.schoolNPSN && String(t.schoolNPSN).toLowerCase() === cleanId)
+          (t.email && String(t.email).trim().toLowerCase() === cleanId) ||
+          (t.schoolNPSN && String(t.schoolNPSN).trim().toLowerCase() === cleanId)
         );
         if (byMeta) return byMeta;
 
-        // Cari di daftar users masing-masing tenantDatabase
+        // Pencocokan eksak terhadap username / email pengguna di tenantDatabase
         for (const [tId, db] of Object.entries(MockStore.tenantDatabases)) {
           const foundUser = (db.users || []).find(u =>
-            (u.username && String(u.username).toLowerCase() === cleanId) ||
-            (u.email && String(u.email).toLowerCase() === cleanId)
+            (u.username && String(u.username).trim().toLowerCase() === cleanId) ||
+            (u.email && String(u.email).trim().toLowerCase() === cleanId)
           );
           if (foundUser && MockStore.centralDB.tenants[tId]) {
             return MockStore.centralDB.tenants[tId];
@@ -2457,19 +2534,27 @@
       },
 
       handleLoginUsernameInput(val) {
-        const explicitId = document.getElementById('login-tenant')?.value || '';
-        const meta = this.resolveTenantByIdentifier(val, explicitId);
+        const cleanVal = String(val || '').trim();
+        const tEl = document.getElementById('login-tenant');
         const box = document.getElementById('auto-detected-tenant-box');
         const actBanner = document.getElementById('activation-realtime-banner');
         const actText = document.getElementById('activation-realtime-text');
 
-        if (!meta) {
+        if (!cleanVal) {
+          if (tEl) tEl.value = '';
           box?.classList.add('hidden');
           actBanner?.classList.add('hidden');
           return;
         }
 
-        const tEl = document.getElementById('login-tenant');
+        const meta = this.resolveTenantByIdentifier(cleanVal, '');
+        if (!meta) {
+          if (tEl) tEl.value = '';
+          box?.classList.add('hidden');
+          actBanner?.classList.add('hidden');
+          return;
+        }
+
         if (tEl) tEl.value = meta.tenantId;
 
         if (meta.tenantStatus === 'ACTIVE') {
@@ -2657,16 +2742,75 @@
 
       async handleLogin(e) {
         e.preventDefault();
-        const username = Security.sanitizeInput(document.getElementById('login-username').value);
+        if (this.state.isLoggingInClient) return;
+        const username = Security.sanitizeInput(document.getElementById('login-username').value).trim();
         const password = document.getElementById('login-password').value;
-        let tenantId = Security.sanitizeInput(document.getElementById('login-tenant').value);
+        let tenantId = Security.sanitizeInput(document.getElementById('login-tenant').value).trim();
 
         try {
           if (!IS_PREVIEW) {
+            const matchedMeta = this.resolveTenantByIdentifier(username, tenantId);
+            if (matchedMeta) {
+              if (matchedMeta.tenantStatus === 'SUSPENDED') {
+                throw new Error('LISENSI DITANGGUHKAN (SUSPENDED): Hubungi Owner SaaS untuk mengaktifkan kembali akses sekolah Anda.');
+              }
+              if (matchedMeta.tenantStatus !== 'ACTIVE') {
+                throw new Error('Akun sekolah Anda masih menunggu verifikasi & aktivasi Owner SaaS.');
+              }
+              // Super cepat 0ms jika kredensial klien sudah terverifikasi sebelumnya di perangkat ini
+              const localDb = MockStore.tenantDatabases[matchedMeta.tenantId];
+              const localUser = localDb && (localDb.users || []).find(u =>
+                ((u.username && u.username.toLowerCase() === username.toLowerCase()) ||
+                 (u.email && u.email.toLowerCase() === username.toLowerCase())) &&
+                u.password === password
+              );
+              if (localUser && localUser._verifiedSessionToken) {
+                this.showDetectedTenantCard(matchedMeta);
+                this.state.session = {
+                  sessionToken: localUser._verifiedSessionToken,
+                  userId: localUser.userId,
+                  username: localUser.username,
+                  fullName: localUser.fullName,
+                  role: localUser.role,
+                  assignedClass: localUser.assignedClass || 'ALL',
+                  tenantId: matchedMeta.tenantId,
+                  dbCode: matchedMeta.dbCode,
+                  _cachedPwd: password,
+                  expiresAt: Date.now() + (6 * 60 * 60 * 1000)
+                };
+                sessionStorage.setItem('BID_SD_SESSION', JSON.stringify(this.state.session));
+                this.toast(`Login berhasil! Terhubung ke ${this.state.session.dbCode}.`, 'success');
+                this.enterApp();
+                this.syncActiveTenantFromGAS();
+                return;
+              }
+            }
+
+            this.state.isLoggingInClient = true;
             const res = await this.apiCall('authenticateUser', 'auth', { tenantId, username, password });
             this.state.session = Object.assign({}, res.data, { _cachedPwd: password });
-            this.getActiveTenantMeta();
-            this.getActiveTenantDB();
+            const activeMeta = this.getActiveTenantMeta();
+            const activeDb = this.getActiveTenantDB();
+            if (activeDb) {
+              activeDb.users = activeDb.users || [];
+              const existingU = activeDb.users.find(u => String(u.username).toLowerCase() === username.toLowerCase() || String(u.email).toLowerCase() === username.toLowerCase());
+              if (existingU) {
+                existingU.password = password;
+                existingU._verifiedSessionToken = res.data.sessionToken;
+              } else {
+                activeDb.users.push({
+                  userId: res.data.userId,
+                  username: res.data.username,
+                  email: username,
+                  password: password,
+                  fullName: res.data.fullName,
+                  role: res.data.role,
+                  assignedClass: res.data.assignedClass || 'ALL',
+                  _verifiedSessionToken: res.data.sessionToken
+                });
+              }
+            }
+            if (activeMeta) this.showDetectedTenantCard(activeMeta);
             this.persistSaaSState();
             sessionStorage.setItem('BID_SD_SESSION', JSON.stringify(this.state.session));
             this.toast(`Login berhasil! Terhubung ke Spreadsheet ${this.state.session.dbCode}.`, 'success');
@@ -2712,6 +2856,8 @@
           throw new Error('Akun atau identitas sekolah tidak ditemukan.');
         } catch (err) {
           this.toast(err.message, 'error');
+        } finally {
+          this.state.isLoggingInClient = false;
         }
       },
 
@@ -3270,18 +3416,125 @@
           t.paymentStatus = 'LUNAS';
           t.justActivatedByOwner = true;
           t.activatedAt = new Date().toISOString();
+        } else if (newStatus === 'SUSPENDED') {
+          t.paymentStatus = 'DITANGGUHKAN';
         }
         this.persistSaaSState();
         this.closeModal();
         this.toast(`Status lisensi ${t.schoolName} diperbarui menjadi ${newStatus}.`, 'success');
         this.navigate('tenants');
 
-        if (!IS_PREVIEW && newStatus === 'ACTIVE') {
-          this.apiCall('approveAndProvisionTenant', 'central', {
-            tenantId,
-            paymentNotes,
-            ownerWhatsapp: MockStore.centralDB.ownerConfig.ownerWhatsapp
-          }).catch(() => {});
+        if (!IS_PREVIEW) {
+          try {
+            if (newStatus === 'ACTIVE') {
+              await this.apiCall('approveAndProvisionTenant', 'central', {
+                tenantId,
+                paymentNotes,
+                ownerWhatsapp: MockStore.centralDB.ownerConfig.ownerWhatsapp
+              });
+            } else if (newStatus === 'SUSPENDED') {
+              await this.apiCall('suspendTenant', 'central', { tenantId });
+            }
+            await this.syncTenantsFromCentralDB(false);
+          } catch (err) {
+            this.toast('Gagal menyinkronkan status ke Central DB: ' + err.message, 'error');
+          }
+        }
+      },
+
+      async toggleSuspendTenant(tenantId) {
+        const t = MockStore.centralDB.tenants[tenantId];
+        if (!t) return;
+        const nextStatus = t.tenantStatus === 'SUSPENDED' ? 'ACTIVE' : 'SUSPENDED';
+        t.tenantStatus = nextStatus;
+        t.paymentStatus = nextStatus === 'SUSPENDED' ? 'DITANGGUHKAN' : 'LUNAS';
+        this.persistSaaSState();
+        this.toast(`Status ${t.schoolName} diubah menjadi ${nextStatus}.`, 'info');
+        this.navigate('tenants');
+        if (!IS_PREVIEW) {
+          try {
+            if (nextStatus === 'SUSPENDED') {
+              await this.apiCall('suspendTenant', 'central', { tenantId });
+            } else {
+              await this.apiCall('approveAndProvisionTenant', 'central', {
+                tenantId,
+                paymentNotes: t.paymentNotes || 'Diaktifkan kembali oleh Owner',
+                ownerWhatsapp: MockStore.centralDB.ownerConfig.ownerWhatsapp
+              });
+            }
+            await this.syncTenantsFromCentralDB(false);
+          } catch (err) {
+            this.toast('Gagal mengubah status di Central DB: ' + err.message, 'error');
+          }
+        }
+      },
+
+      openResetClientPasswordModal(tenantId) {
+        const t = MockStore.centralDB.tenants[tenantId];
+        if (!t) return;
+        const body = `
+          <form id="reset-client-pwd-form" onsubmit="App.submitResetClientPassword(event, '${Security.escapeHtml(tenantId)}')" class="space-y-3">
+            <p class="text-xs text-slate-600">Reset sandi untuk akun admin <strong>${Security.escapeHtml(t.email)}</strong> (${Security.escapeHtml(t.schoolName)}).</p>
+            <div>
+              <label class="block text-xs font-bold text-slate-700 uppercase mb-1">Kata Sandi Baru *</label>
+              <input type="text" name="newPassword" required minlength="6" placeholder="Minimal 6 karakter" class="w-full px-3 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs" />
+            </div>
+          </form>
+        `;
+        const footer = `
+          <button type="button" onclick="App.closeModal()" class="px-4 py-2 rounded-xl border border-slate-200 text-xs font-semibold">Batal</button>
+          <button type="submit" form="reset-client-pwd-form" class="px-5 py-2.5 rounded-xl bg-amber-600 text-white text-xs font-bold">Simpan Sandi Baru</button>
+        `;
+        this.openModal('Reset Kata Sandi Klien', body, footer, 'max-w-md');
+      },
+
+      async submitResetClientPassword(e, tenantId) {
+        e.preventDefault();
+        const newPassword = new FormData(e.target).get('newPassword');
+        const db = MockStore.tenantDatabases[tenantId];
+        if (db && db.users && db.users.length > 0) {
+          db.users[0].password = newPassword;
+          delete db.users[0]._verifiedSessionToken;
+        }
+        this.persistSaaSState();
+        this.closeModal();
+        this.toast('Kata sandi admin klien berhasil direset.', 'success');
+        if (!IS_PREVIEW) {
+          try {
+            await this.apiCall('resetClientPassword', 'central', { tenantId, newPassword });
+          } catch (err) {
+            this.toast('Gagal mereset sandi di Central DB: ' + err.message, 'error');
+          }
+        }
+      },
+
+      confirmDeleteTenant(tenantId) {
+        const t = MockStore.centralDB.tenants[tenantId];
+        if (!t) return;
+        const body = `<p class="text-xs text-slate-700">Yakin ingin menghapus lisensi <strong>${Security.escapeHtml(t.schoolName)}</strong> (${Security.escapeHtml(t.dbCode)}) secara permanen? Akun klien tidak akan bisa login lagi.</p>`;
+        const footer = `
+          <button type="button" onclick="App.closeModal()" class="px-4 py-2 rounded-xl border border-slate-200 text-xs font-semibold">Batal</button>
+          <button type="button" onclick="App.executeDeleteTenant('${Security.escapeHtml(tenantId)}')" class="px-5 py-2.5 rounded-xl bg-rose-600 text-white text-xs font-bold">Ya, Hapus Permanen</button>
+        `;
+        this.openModal('Konfirmasi Hapus Klien', body, footer, 'max-w-md');
+      },
+
+      async executeDeleteTenant(tenantId) {
+        this.markTenantDeletedLocally(tenantId);
+        delete MockStore.centralDB.tenants[tenantId];
+        delete MockStore.tenantDatabases[tenantId];
+        this.persistSaaSState();
+        this.populateTenantDropdown();
+        this.closeModal();
+        this.toast('Tenant klien berhasil dihapus 100% dari sistem.', 'info');
+        this.navigate('tenants');
+        if (!IS_PREVIEW) {
+          try {
+            await this.apiCall('deleteTenant', 'central', { tenantId });
+            await this.syncTenantsFromCentralDB(false);
+          } catch (err) {
+            this.toast('Gagal menghapus dari Central DB: ' + err.message, 'error');
+          }
         }
       },
 
